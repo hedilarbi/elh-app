@@ -8,8 +8,10 @@ use App\Entity\RefreshToken;
 use App\Entity\Resetpassword;
 use App\Entity\User;
 use App\Services\CsrfTokenService;
+use App\Services\InvalidSocialTokenException;
 use App\Services\RelationService;
 use App\Services\S3Service;
+use App\Services\SocialTokenVerifier;
 use App\Services\UserService;
 use App\UIBuilder\UserUI;
 use Doctrine\ORM\EntityManagerInterface;
@@ -26,7 +28,8 @@ class UserController extends AbstractController
 {
     public function __construct(private readonly EntityManagerInterface $entityManager, private readonly UserUI $userUI,
                                 private readonly CsrfTokenService $csrfTokenService, private readonly S3Service $s3Service,
-                                private readonly RelationService $relationService, private readonly LoggerInterface $logger, private readonly UserService $userService) {}
+                                private readonly RelationService $relationService, private readonly LoggerInterface $logger, private readonly UserService $userService,
+                                private readonly SocialTokenVerifier $socialTokenVerifier) {}
 
     #[Route('/get-user-infos')]
     public function getUserInfos(Request $request) {
@@ -63,6 +66,28 @@ class UserController extends AbstractController
         $data = json_decode($request->getContent());
         $userRegistration = $data->userRegistration;
         $jsonReponse = new JsonResponse();
+
+        $authProvider = 'email';
+        if (isset($userRegistration->authProvider) && in_array($userRegistration->authProvider, ['email', 'google', 'apple'], true)) {
+            $authProvider = $userRegistration->authProvider;
+        }
+        // Backward compatibility with older Flutter payloads
+        if (isset($userRegistration->isGoogleSignup) && $userRegistration->isGoogleSignup === true) {
+            $authProvider = 'google';
+        }
+        if (isset($userRegistration->isAppleSignup) && $userRegistration->isAppleSignup === true) {
+            $authProvider = 'apple';
+        }
+        // Une inscription Google/Apple saute la vérification par e-mail :
+        // l'adresse doit donc être prouvée par le fournisseur.
+        if ($authProvider !== 'email') {
+            $verifiedEmail = $this->resolveSocialEmail($authProvider, $userRegistration->idToken ?? null, $userRegistration->email);
+            if ($verifiedEmail instanceof JsonResponse) {
+                return $verifiedEmail;
+            }
+            $userRegistration->email = $verifiedEmail;
+        }
+
         $alreadyExist = $this->entityManager->getRepository(User::class)->findOneBy(['email' => $userRegistration->email]);
         
         if(!is_null($alreadyExist)) {
@@ -88,17 +113,6 @@ class UserController extends AbstractController
             $user->setLastname($userRegistration->lastname);
             $user->setPhone($userRegistration->phone);
             $user->setPhonePrefix($userRegistration->phonePrefix);
-            $authProvider = 'email';
-            if (isset($userRegistration->authProvider) && in_array($userRegistration->authProvider, ['email', 'google', 'apple'], true)) {
-                $authProvider = $userRegistration->authProvider;
-            }
-            // Backward compatibility with older Flutter payloads
-            if (isset($userRegistration->isGoogleSignup) && $userRegistration->isGoogleSignup === true) {
-                $authProvider = 'google';
-            }
-            if (isset($userRegistration->isAppleSignup) && $userRegistration->isAppleSignup === true) {
-                $authProvider = 'apple';
-            }
             $user->setAuthProvider($authProvider);
 
             // Social signup should bypass OTP email verification flow.
@@ -303,6 +317,35 @@ public function registerAppleFlutter(Request $request): JsonResponse
     return $this->signInWithProviderFlutter($request, 'apple', 'Apple');
 }
 
+/**
+ * E-mail prouvé par le jeton Google/Apple, ou réponse d'erreur à renvoyer.
+ * Sans jeton (anciennes versions de l'app), l'e-mail reçu n'est accepté que
+ * tant que SOCIAL_LOGIN_REQUIRE_TOKEN est désactivé.
+ */
+private function resolveSocialEmail(string $provider, mixed $idToken, ?string $claimedEmail): string|JsonResponse
+{
+    if ($idToken === null || $idToken === '') {
+        if ($this->socialTokenVerifier->isTokenRequired()) {
+            return new JsonResponse(['message' => "Merci de mettre l'application à jour pour vous connecter."], 426);
+        }
+        $this->logger->warning('Social login without signed token', ['provider' => $provider]);
+
+        return (string) $claimedEmail;
+    }
+
+    try {
+        return $this->socialTokenVerifier->verifyEmail($provider, is_string($idToken) ? $idToken : '');
+    } catch (InvalidSocialTokenException $e) {
+        $this->logger->warning('Social login token rejected', ['provider' => $provider, 'reason' => $e->getMessage()]);
+
+        return new JsonResponse(['message' => 'Votre connexion a expiré, merci de vous reconnecter.'], 401);
+    } catch (\Exception $e) {
+        $this->logger->error('Social login verification unavailable: '.$e->getMessage());
+
+        return new JsonResponse(['message' => "Une erreur s'est produite, merci de réessayer plus tard."], 503);
+    }
+}
+
 private function signInWithProviderFlutter(Request $request, string $expectedProvider, string $providerLabel): JsonResponse
 {
     $data = json_decode($request->getContent(), true);
@@ -313,6 +356,11 @@ private function signInWithProviderFlutter(Request $request, string $expectedPro
         $jsonResponse->setStatusCode(400);
         $jsonResponse->setData(['message' => 'Email is required']);
         return $jsonResponse;
+    }
+
+    $email = $this->resolveSocialEmail($expectedProvider, $data['idToken'] ?? null, $email);
+    if ($email instanceof JsonResponse) {
+        return $email;
     }
 
     $user = $this->entityManager->getRepository(User::class)->findOneBy(['email' => $email]);

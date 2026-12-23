@@ -7,6 +7,9 @@ parameters:
     aws_ID: '%env(aws_ID)%'
     aws_secret: '%env(aws_secret)%'
     captcha_key_public: '%env(captcha_key_public)%'
+    # Mettre a 1 dans l'environnement une fois la nouvelle version de l'app en ligne :
+    # les connexions Google/Apple sans jeton signe seront alors refusees.
+    env(SOCIAL_LOGIN_REQUIRE_TOKEN): '0'
 
 
 services:
@@ -31,5 +34,15 @@ services:
             - '../src/Entity/'
             - '../src/Kernel.php'
             - '../src/Kernel.php'
+    App\Services\SocialTokenVerifier:
+        arguments:
+            $tokenRequired: '%env(bool:SOCIAL_LOGIN_REQUIRE_TOKEN)%'
+            $audiences:
+                google:
+                    # Client web (jetons Android) puis client iOS, projet elhapp-78deb
+                    - '491043737373-tsh4kmik35dem2c9nkmu5vbsic7s8cde.apps.googleusercontent.com'
+                    - '491043737373-hd7i8hlvqu1568p18ppop4medtceheg4.apps.googleusercontent.com'
+                apple:
+                    - 'com.elh.app'
     # add more service definitions when explicit configuration is needed
     # please note that last definitions always *replace* previous ones
